@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.2](https://github.com/JimmyMultani/omada-usage-monitor/compare/v1.4.1...v1.4.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* bump python from `5862d97` to `612257d` ([#37](https://github.com/JimmyMultani/omada-usage-monitor/issues/37)) ([74b0d44](https://github.com/JimmyMultani/omada-usage-monitor/commit/74b0d44beb915c7ef4faaafdcaaa2d15ab2b8a2c))
+* bump python from `612257d` to `f7fe79c` ([#39](https://github.com/JimmyMultani/omada-usage-monitor/issues/39)) ([47f7d6c](https://github.com/JimmyMultani/omada-usage-monitor/commit/47f7d6cef06eaa7e711e1644c8d7f7a04f43635f))
+
 ## [1.4.1](https://github.com/JimmyMultani/omada-usage-monitor/compare/v1.4.0...v1.4.1) (2026-11-14)
 
 
