@@ -1,4 +1,4 @@
-FROM python:3.14-alpine@sha256:612257d84643cd0004760235eac1b33ca0b4b7d45910a9644033020e9a316487
+FROM python:3.14-alpine@sha256:f7fe79c2ed17558835aaeeaa1a5236a14834ce5341bd1ef89d93646b9feaa7b3
 
 # Fixed, non-root UID/GID so bind-mounted data dirs can be chowned to match.
 ARG APP_UID=10001
