@@ -3,6 +3,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -190,6 +191,111 @@ class AlertTest(unittest.TestCase):
         self.assertTrue(monitor.claim_alert(self.db, "m", "daily_up", 0))
         self.assertFalse(monitor.claim_alert(self.db, "m", "daily_up", monitor.ALERT_COOLDOWN_SECONDS - 1))
         self.assertTrue(monitor.claim_alert(self.db, "m", "daily_up", monitor.ALERT_COOLDOWN_SECONDS))
+
+
+class QuietHoursTest(unittest.TestCase):
+    MAC = "11-11-11-11-11-11"
+    EXEMPT = "AA-AA-AA-AA-AA-AA"
+    QUIET = {"hours": "01:00-06:00", "sustained_mbps": {"up": 2}}
+    THRESHOLDS = {
+        "vlans": {"20": {"label": "IoT", "sustained_mbps": {"up": 10, "down": 100}, "quiet_hours": QUIET}},
+        "clients": {EXEMPT: {"sustained_mbps": {"up": None}}},
+    }
+
+    def setUp(self):
+        # Not UTC, so a UTC/local mix-up fails.
+        env = mock.patch.dict(os.environ, {"TZ": "EST5"})
+        env.start()
+        time.tzset()
+        self.addCleanup(time.tzset)
+        self.addCleanup(env.stop)
+        self.db = monitor.open_db(":memory:")
+
+    @staticmethod
+    def at(clock):
+        return int(time.mktime(time.strptime(f"2026-01-15 {clock}", "%Y-%m-%d %H:%M")))
+
+    def upload(self, start, polls, rate, mac=MAC, thresholds=None):
+        """Upload at `rate` from `start`; returns {poll time: alerts} for the polls that alerted."""
+        alerts, begin = {}, self.at(start)
+        for i in range(polls + 1):
+            now, seen = begin + i * INTERVAL, [client(mac=mac, up=i * upload_mbps(rate))]
+            monitor.record_poll(self.db, seen, now, INTERVAL * 2)
+            messages = monitor.check_alerts(self.db, seen, thresholds or self.THRESHOLDS, now, INTERVAL)
+            if messages:
+                alerts[time.strftime("%H:%M", time.localtime(now))] = messages
+        return alerts
+
+    def test_lower_limit_applies_during_quiet_hours(self):
+        alerts = self.upload("03:00", 4, 5)
+        self.assertEqual(list(alerts), ["03:15"])
+        self.assertIn("(quiet hours 01:00-06:00 limit 2 Mbps)", alerts["03:15"][0])
+
+    def test_regular_limit_applies_the_rest_of_the_day(self):
+        self.assertEqual(self.upload("15:00", 4, 5), {})
+
+    def test_traffic_before_quiet_hours_is_not_held_to_their_limit(self):
+        self.assertEqual(list(self.upload("00:30", 12, 5)), ["01:15"])
+
+    def test_quiet_limit_stops_at_the_end(self):
+        self.assertEqual(self.upload("05:50", 6, 5), {})
+
+    def test_regular_alert_does_not_hide_a_quiet_hours_one(self):
+        self.assertEqual(list(self.upload("00:30", 12, 12)), ["00:45", "01:15"])
+
+    def test_client_exemption_beats_vlan_quiet_hours(self):
+        self.assertEqual(self.upload("03:00", 4, 50, mac=self.EXEMPT), {})
+
+    def test_client_quiet_hours_beat_everything(self):
+        thresholds = {**self.THRESHOLDS, "clients": {self.EXEMPT: {"sustained_mbps": {"up": None}, "quiet_hours": self.QUIET}}}
+        self.assertEqual(list(self.upload("03:00", 4, 5, mac=self.EXEMPT, thresholds=thresholds)), ["03:15"])
+
+    def test_null_turns_a_limit_off_during_quiet_hours(self):
+        quiet = {"hours": "01:00-06:00", "sustained_mbps": {"up": None}}
+        thresholds = {**self.THRESHOLDS, "clients": {self.MAC: {"quiet_hours": quiet}}}
+        self.assertEqual(self.upload("03:00", 4, 50, thresholds=thresholds), {})
+
+    def test_unlisted_direction_keeps_its_regular_limit(self):
+        self.assertIsNone(monitor.quiet_limit(self.THRESHOLDS, self.MAC, 20, "down", self.at("03:00"), self.at("03:15")))
+
+    def test_ranges(self):
+        for hours, clock, expected in (
+            ("01:00-06:00", "00:59", False), ("01:00-06:00", "01:00", True),
+            ("01:00-06:00", "05:59", True), ("01:00-06:00", "06:00", False),
+            ("22:00-06:00", "21:59", False), ("22:00-06:00", "23:30", True),
+            ("22:00-06:00", "00:00", True), ("22:00-06:00", "06:00", False),
+            ("22:00-00:00", "23:59", True), ("22:00-00:00", "00:00", False),
+        ):
+            with self.subTest(hours=hours, clock=clock):
+                self.assertEqual(monitor.in_hours(hours, self.at(clock)), expected)
+
+    def test_valid_quiet_hours_are_kept(self):
+        problems = []
+        entry = {"quiet_hours": self.QUIET}
+        self.assertEqual(monitor.check_entry("x", entry, monitor.CLIENT_KEYS, problems), entry)
+        self.assertEqual(problems, [])
+
+    def test_unusable_quiet_hours_are_dropped_and_reported(self):
+        limits = {"up": 2}
+        bad_hours = 'x.quiet_hours.hours: must be a time range like "01:00-06:00"; quiet_hours ignored'
+        for quiet, expected in (
+            ("01:00-06:00", "x.quiet_hours: must be an object; ignored"),
+            ({"sustained_mbps": limits}, bad_hours),
+            ({"hours": "01-06", "sustained_mbps": limits}, bad_hours),
+            ({"hours": "01:00-24:00", "sustained_mbps": limits}, bad_hours),
+            ({"hours": "01:00-01:00", "sustained_mbps": limits}, bad_hours),
+            ({"hours": "01:00-06:00"}, "x.quiet_hours: needs sustained_mbps limits; ignored"),
+        ):
+            with self.subTest(quiet=quiet):
+                problems = []
+                self.assertEqual(monitor.check_entry("x", {"quiet_hours": quiet}, monitor.VLAN_KEYS, problems), {})
+                self.assertEqual(problems, [expected])
+
+    def test_daily_limits_are_not_supported_in_quiet_hours(self):
+        problems = []
+        entry = {"quiet_hours": {**self.QUIET, "daily_gb": {"up": 1}}}
+        self.assertEqual(monitor.check_entry("x", entry, monitor.VLAN_KEYS, problems), {"quiet_hours": self.QUIET})
+        self.assertEqual(problems, ['x.quiet_hours: unknown key "daily_gb"; ignored'])
 
 
 class BaselineAlertTest(unittest.TestCase):

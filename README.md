@@ -19,7 +19,8 @@ ghcr.io/jimmymultani/omada-usage-monitor
 
 - **⚠️ Sustained rate:** a client's upload or download stays above its
   `sustained_mbps` limit for 3 consecutive polls (~15 min at the default
-  interval). A single spike never alerts.
+  interval). A single spike never alerts. The limit can be different
+  overnight (see [Quiet hours](#quiet-hours)).
 - **📈 Daily volume:** a client's rolling 24-hour upload or download passes its
   `daily_gb` limit.
 - **🔺 Unusual volume:** a client's rolling 24-hour upload or download is more
@@ -197,6 +198,7 @@ than `max(15 min, 3 × POLL_INTERVAL_SECONDS)`.
       "alert_new_devices": true,
       "baseline_multiplier": { "up": 5, "down": 5 },
       "sustained_mbps": { "up": 10, "down": 100 },
+      "quiet_hours": { "hours": "01:00-06:00", "sustained_mbps": { "up": 5 } },
       "daily_gb": { "up": 100, "down": 500 }
     }
   },
@@ -221,6 +223,8 @@ than `max(15 min, 3 × POLL_INTERVAL_SECONDS)`.
   polls in a row. **`daily_gb`** is the rolling 24-hour total limit.
   **`baseline_multiplier`** alerts when the last 24 hours exceed that multiple
   of the client's usual day. All three take separate `up` and `down` values.
+- **`quiet_hours`** sets different `sustained_mbps` limits for part of the day
+  (see [Quiet hours](#quiet-hours)). Works on VLANs and clients.
 - **`clients`** is keyed by MAC address. Lowercase and colons are fine; they're
   normalized to Omada's `AA-BB-CC-DD-EE-FF`. A client's keys override its
   VLAN's limits per direction. Anything not overridden is inherited.
@@ -237,6 +241,30 @@ report-only until it's fixed.
 
 Start with loose limits that only catch obvious runaways, then tighten them
 once a week of daily reports shows real baselines.
+
+### Quiet hours
+
+A camera uploading at 6 Mbps may be normal at 3pm and suspicious at 3am.
+`quiet_hours` replaces the `sustained_mbps` limits during a daily time range:
+
+```json
+"quiet_hours": { "hours": "01:00-06:00", "sustained_mbps": { "up": 5 } }
+```
+
+- `hours` is `HH:MM-HH:MM` in local time (set `TZ` on the container). The end
+  is exclusive, and a range like `22:00-06:00` runs past midnight.
+- A direction you leave out keeps its regular limit. `null` turns that
+  direction off during quiet hours, e.g. for a device that backs up overnight.
+- A client's own `sustained_mbps` override beats its VLAN's quiet hours, so a
+  client you've exempted stays exempt overnight. To change that, give the
+  client its own `quiet_hours`.
+- All 3 polls must fall inside the range, so the first alert comes ~15 min
+  after it starts, and a range shorter than that never applies.
+- Quiet-hours alerts have their own 6-hour cooldown, so an alert from the
+  evening doesn't hide one overnight.
+
+Only sustained rates have quiet hours. `daily_gb` and `baseline_multiplier`
+cover a rolling 24 hours, so at 1am they'd mostly be measuring the day before.
 
 ### Baseline alerts
 

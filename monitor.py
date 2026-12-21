@@ -61,8 +61,10 @@ BASELINE_COOLDOWN_SECONDS = DAY
 
 LIMIT_KINDS = ("sustained_mbps", "daily_gb", "baseline_multiplier")
 VLAN_FLAGS = ("report_top_uploaders", "alert_new_devices")
-VLAN_KEYS = {"label", *VLAN_FLAGS, *LIMIT_KINDS}
-CLIENT_KEYS = {"note", *LIMIT_KINDS}
+VLAN_KEYS = {"label", "quiet_hours", *VLAN_FLAGS, *LIMIT_KINDS}
+CLIENT_KEYS = {"note", "quiet_hours", *LIMIT_KINDS}
+QUIET_HOURS_KEYS = {"hours", "sustained_mbps"}
+QUIET_HOURS_PATTERN = re.compile(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)", re.ASCII)
 MAC_PATTERN = re.compile(r"[0-9A-F]{2}(-[0-9A-F]{2}){5}")
 
 
@@ -321,20 +323,53 @@ def check_entry(where: str, entry: object, allowed: set, problems: list[str]) ->
     for kind in LIMIT_KINDS:
         if kind not in clean:
             continue
-        limits = clean[kind]
-        if not isinstance(limits, dict):
-            problems.append(f'{where}.{kind}: must be an object like {{"up": 10, "down": 100}}; ignored')
+        limits = check_limits(f"{where}.{kind}", clean[kind], problems)
+        if limits is None:
             del clean[kind]
-            continue
-        clean[kind] = {}
-        for direction, limit in limits.items():
-            if direction not in ("up", "down"):
-                problems.append(f'{where}.{kind}: unknown key "{direction}"; ignored')
-            elif limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit < 0):
-                problems.append(f"{where}.{kind}.{direction}: must be a non-negative number or null; ignored")
-            else:
-                clean[kind][direction] = limit
+        else:
+            clean[kind] = limits
+    if "quiet_hours" in clean:
+        quiet = check_quiet_hours(f"{where}.quiet_hours", clean["quiet_hours"], problems)
+        if quiet is None:
+            del clean["quiet_hours"]
+        else:
+            clean["quiet_hours"] = quiet
     return clean
+
+
+def check_limits(where: str, limits: object, problems: list[str]) -> Optional[dict]:
+    """An up/down limits object with unusable values dropped, or None if it
+    isn't an object."""
+    if not isinstance(limits, dict):
+        problems.append(f'{where}: must be an object like {{"up": 10, "down": 100}}; ignored')
+        return None
+    clean = {}
+    for direction, limit in limits.items():
+        if direction not in ("up", "down"):
+            problems.append(f'{where}: unknown key "{direction}"; ignored')
+        elif limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit < 0):
+            problems.append(f"{where}.{direction}: must be a non-negative number or null; ignored")
+        else:
+            clean[direction] = limit
+    return clean
+
+
+def check_quiet_hours(where: str, quiet: object, problems: list[str]) -> Optional[dict]:
+    """A quiet_hours object with unusable values dropped, or None if it can't
+    be used at all."""
+    if not isinstance(quiet, dict):
+        problems.append(f"{where}: must be an object; ignored")
+        return None
+    problems += [f'{where}: unknown key "{key}"; ignored' for key in sorted(quiet.keys() - QUIET_HOURS_KEYS)]
+    hours = quiet.get("hours")
+    if not isinstance(hours, str) or not QUIET_HOURS_PATTERN.fullmatch(hours) or hours[:5] == hours[6:]:
+        problems.append(f'{where}.hours: must be a time range like "01:00-06:00"; quiet_hours ignored')
+        return None
+    if "sustained_mbps" not in quiet:
+        problems.append(f"{where}: needs sustained_mbps limits; ignored")
+        return None
+    limits = check_limits(f"{where}.sustained_mbps", quiet["sustained_mbps"], problems)
+    return None if limits is None else {"hours": hours, "sustained_mbps": limits}
 
 
 def report_threshold_problems(db: sqlite3.Connection, webhook_url: Optional[str], path: str, problems: list[str]) -> None:
@@ -370,6 +405,33 @@ def limits_for(thresholds: dict, mac: str, vid: int) -> dict:
     for kind in LIMIT_KINDS:
         limits[kind] = {**vlan.get(kind, {}), **client.get(kind, {})}
     return limits
+
+
+def in_hours(hours: str, ts: int) -> bool:
+    """Whether `ts` falls in a local time range like "01:00-06:00". The end is
+    exclusive, and a range that ends before it starts runs past midnight."""
+    start, end = hours.split("-")
+    at = time.strftime("%H:%M", time.localtime(ts))
+    return start <= at < end if start < end else at >= start or at < end
+
+
+def quiet_limit(thresholds: dict, mac: str, vid: int, direction: str, since: int, now: int) -> Optional[tuple[Optional[float], str]]:
+    """The quiet-hours sustained limit covering `since` to `now`, as (limit,
+    hours), or None if the regular limit applies. Both ends must be in quiet
+    hours, so traffic from just before they start isn't held to their limit.
+
+    A client's regular limit beats its VLAN's quiet hours, so a client
+    exempted from a limit stays exempt overnight.
+    """
+    client = thresholds.get("clients", {}).get(mac, {})
+    vlan = thresholds.get("vlans", {}).get(str(vid), {})
+    for entry in (client, vlan):
+        quiet = entry.get("quiet_hours")
+        if quiet and direction in quiet["sustained_mbps"] and in_hours(quiet["hours"], since) and in_hours(quiet["hours"], now):
+            return quiet["sustained_mbps"][direction], quiet["hours"]
+        if direction in entry.get("sustained_mbps", {}):
+            return None
+    return None
 
 
 def sustained_rate(db: sqlite3.Connection, mac: str, direction: str, polls: int, max_gap: int) -> Optional[float]:
@@ -561,14 +623,19 @@ def check_alerts(db: sqlite3.Connection, clients: list[dict], thresholds: dict, 
         footer = f"24h so far: ↑ {gb(up_24h):.1f} GB  ↓ {gb(down_24h):.1f} GB"
 
         for direction in ("up", "down"):
-            limit = limits["sustained_mbps"].get(direction)
+            since = now - SUSTAINED_POLLS * poll_interval
+            quiet = quiet_limit(thresholds, mac, vid, direction, since, now)
+            limit, hours = quiet or (limits["sustained_mbps"].get(direction), None)
             if limit is not None:
+                # A separate kind, so an evening alert's cooldown doesn't hide a quiet-hours one.
+                kind = f"quiet_{direction}" if hours else f"sustained_{direction}"
                 rate = sustained_rate(db, mac, direction, SUSTAINED_POLLS, max_gap)
-                if rate is not None and rate > limit and claim_alert(db, mac, f"sustained_{direction}", now):
+                if rate is not None and rate > limit and claim_alert(db, mac, kind, now):
+                    when = f"quiet hours {hours} " if hours else ""
                     minutes = SUSTAINED_POLLS * poll_interval // 60
                     messages.append(
                         f"⚠️ {describe(client, thresholds)} has been {arrows[direction]} at ≥ {rate:.1f} Mbps "
-                        f"for ~{minutes} min (limit {limit} Mbps).\n{footer}"
+                        f"for ~{minutes} min ({when}limit {limit} Mbps).\n{footer}"
                     )
 
             limit = limits["daily_gb"].get(direction)
