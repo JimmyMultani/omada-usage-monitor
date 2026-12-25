@@ -8,6 +8,7 @@
       "label": "IoT",
       "report_top_uploaders": true,
       "alert_new_devices": true,
+      "alert_offline_minutes": 30,
       "baseline_multiplier": { "up": 5, "down": 5 },
       "sustained_mbps": { "up": 10, "down": 100 },
       "quiet_hours": { "hours": "01:00-06:00", "sustained_mbps": { "up": 5 } },

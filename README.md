@@ -31,6 +31,10 @@ ghcr.io/jimmymultani/omada-usage-monitor
 - **🆕 New device:** a device joins a VLAN marked `alert_new_devices` for the
   first time. Devices already on the network when the monitor first starts
   don't count, and a device that leaves and comes back isn't new.
+- **📴 / ✅ Offline device** (opt-in per VLAN): a device on a VLAN with
+  `alert_offline_minutes` hasn't been seen for that long, and again when it's
+  back. Catches a camera or sensor going dark. Devices that go offline in the
+  same poll share one post.
 - **📊 Daily report** (once a day, after `DAILY_REPORT_HOUR` local time): the
   top 10 clients by total traffic, the top uploaders on VLANs marked
   `report_top_uploaders`, and any device first seen in the last 24 hours.
@@ -196,6 +200,7 @@ than `max(15 min, 3 × POLL_INTERVAL_SECONDS)`.
       "label": "IoT",
       "report_top_uploaders": true,
       "alert_new_devices": true,
+      "alert_offline_minutes": 30,
       "baseline_multiplier": { "up": 5, "down": 5 },
       "sustained_mbps": { "up": 10, "down": 100 },
       "quiet_hours": { "hours": "01:00-06:00", "sustained_mbps": { "up": 5 } },
@@ -219,6 +224,14 @@ than `max(15 min, 3 × POLL_INTERVAL_SECONDS)`.
 - **`alert_new_devices`** posts as soon as a new device joins that VLAN,
   instead of waiting for the daily report. Useful for VLANs where new
   devices should be rare, like IoT.
+- **`alert_offline_minutes`** posts when a device on that VLAN hasn't been
+  seen for that many minutes, and again when it comes back. Each absence
+  posts once, however long it lasts. Suits VLANs of always-on devices, like
+  cameras. A client override can set its own value, or `null` to opt out
+  (e.g. a phone on that VLAN). Only devices seen since the monitor was
+  upgraded to a version with this setting count, so turning it on doesn't
+  post about devices that left long ago. Keep it above
+  `POLL_INTERVAL_SECONDS`, or a device missing from one poll alerts.
 - **`sustained_mbps`** is the per-poll rate limit, which must be exceeded for 3
   polls in a row. **`daily_gb`** is the rolling 24-hour total limit.
   **`baseline_multiplier`** alerts when the last 24 hours exceed that multiple

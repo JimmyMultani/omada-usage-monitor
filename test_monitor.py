@@ -298,6 +298,80 @@ class QuietHoursTest(unittest.TestCase):
         self.assertEqual(problems, ['x.quiet_hours: unknown key "daily_gb"; ignored'])
 
 
+class OfflineAlertTest(unittest.TestCase):
+    CAM, PLUG, PHONE = "11-11-11-11-11-11", "22-22-22-22-22-22", "33-33-33-33-33-33"
+    THRESHOLDS = {
+        "vlans": {"20": {"label": "IoT", "alert_offline_minutes": 30}, "0": {"label": "Default"}},
+        "clients": {PHONE: {"alert_offline_minutes": None}},
+    }
+
+    def setUp(self):
+        self.db = monitor.open_db(":memory:")
+        self.now = 1_000_000
+
+    def poll(self, *macs, minutes=5, thresholds=None):
+        self.now += minutes * 60
+        seen = [client(mac=mac, name=mac[:2]) for mac in macs]
+        monitor.record_poll(self.db, seen, self.now, INTERVAL * 2)
+        return monitor.offline_alerts(self.db, seen, thresholds or self.THRESHOLDS, self.now)
+
+    def test_alerts_once_after_the_limit_then_when_back(self):
+        self.poll(self.CAM, self.PLUG)
+        self.assertEqual(self.poll(self.PLUG, minutes=25), [])
+        offline = self.poll(self.PLUG)
+        self.assertEqual(len(offline), 1)
+        self.assertTrue(offline[0].startswith("📴 **11**"))
+        self.assertTrue(offline[0].endswith("has gone offline (last seen 30 min ago)."))
+        self.assertEqual(self.poll(self.PLUG, minutes=600), [])
+        back = self.poll(self.CAM, self.PLUG)
+        self.assertEqual(len(back), 1)
+        self.assertTrue(back[0].startswith("✅ **11**"))
+        self.assertTrue(back[0].endswith("is back online (after 10h 35m)."))
+
+    def test_devices_going_offline_together_share_one_post(self):
+        self.poll(self.CAM, self.PLUG)
+        offline = self.poll(self.PHONE, minutes=30)
+        self.assertEqual(len(offline), 1)
+        self.assertTrue(offline[0].startswith("📴 2 devices have gone offline:\n• **11**"))
+        self.assertEqual(offline[0].count("\n• "), 2)
+
+    def test_client_can_opt_out(self):
+        self.poll(self.PHONE, self.CAM)
+        self.assertEqual(self.poll(self.CAM, minutes=60), [])
+
+    def test_client_can_set_its_own_limit(self):
+        thresholds = {**self.THRESHOLDS, "clients": {self.PLUG: {"alert_offline_minutes": 120}}}
+        self.poll(self.CAM, self.PLUG, thresholds=thresholds)
+        self.assertEqual(self.poll(self.CAM, minutes=60, thresholds=thresholds), [])
+        self.assertEqual(len(self.poll(self.CAM, minutes=60, thresholds=thresholds)), 1)
+
+    def test_vlans_without_the_setting_never_alert(self):
+        self.db.execute("INSERT INTO last_seen VALUES (?, ?, 'x', '10.0.0.5', 0)", ("44-44-44-44-44-44", self.now))
+        self.poll(self.CAM)
+        self.assertEqual(self.poll(self.CAM, minutes=600), [])
+
+    def test_a_poll_with_no_clients_changes_nothing(self):
+        self.poll(self.CAM, self.PLUG)
+        self.assertEqual(self.poll(minutes=60), [])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0], 0)
+
+    def test_durations(self):
+        for seconds, text in ((59, "0 min"), (45 * 60, "45 min"), (3600, "1h"), (200 * 60, "3h 20m"), (49 * 3600, "2d 1h"), (2 * 86400, "2d")):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(monitor.format_duration(seconds), text)
+
+    def test_limit_must_be_positive_or_null(self):
+        for value in (0, -5, "30", True):
+            with self.subTest(value=value):
+                problems = []
+                self.assertEqual(monitor.check_entry("x", {"alert_offline_minutes": value}, monitor.VLAN_KEYS, problems), {})
+                self.assertEqual(problems, ["x.alert_offline_minutes: must be a positive number or null; ignored"])
+        problems = []
+        entry = {"alert_offline_minutes": None}
+        self.assertEqual(monitor.check_entry("x", entry, monitor.CLIENT_KEYS, problems), entry)
+        self.assertEqual(problems, [])
+
+
 class BaselineAlertTest(unittest.TestCase):
     """Days are written as one sample each; day 0 is the current 24h window."""
 

@@ -61,8 +61,8 @@ BASELINE_COOLDOWN_SECONDS = DAY
 
 LIMIT_KINDS = ("sustained_mbps", "daily_gb", "baseline_multiplier")
 VLAN_FLAGS = ("report_top_uploaders", "alert_new_devices")
-VLAN_KEYS = {"label", "quiet_hours", *VLAN_FLAGS, *LIMIT_KINDS}
-CLIENT_KEYS = {"note", "quiet_hours", *LIMIT_KINDS}
+VLAN_KEYS = {"label", "quiet_hours", "alert_offline_minutes", *VLAN_FLAGS, *LIMIT_KINDS}
+CLIENT_KEYS = {"note", "quiet_hours", "alert_offline_minutes", *LIMIT_KINDS}
 QUIET_HOURS_KEYS = {"hours", "sustained_mbps"}
 QUIET_HOURS_PATTERN = re.compile(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)", re.ASCII)
 MAC_PATTERN = re.compile(r"[0-9A-F]{2}(-[0-9A-F]{2}){5}")
@@ -206,6 +206,9 @@ CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts);
 CREATE TABLE IF NOT EXISTS first_seen (
     mac TEXT PRIMARY KEY, ts INTEGER, name TEXT, ip TEXT, vid INTEGER
 );
+CREATE TABLE IF NOT EXISTS last_seen (
+    mac TEXT PRIMARY KEY, ts INTEGER, name TEXT, ip TEXT, vid INTEGER
+);
 CREATE TABLE IF NOT EXISTS alerts (
     mac TEXT, kind TEXT, ts INTEGER, PRIMARY KEY (mac, kind)
 );
@@ -316,6 +319,10 @@ def check_entry(where: str, entry: object, allowed: set, problems: list[str]) ->
     if "label" in clean and not isinstance(clean["label"], str):
         problems.append(f"{where}.label: must be a string; ignored")
         del clean["label"]
+    minutes = clean.get("alert_offline_minutes")
+    if minutes is not None and (isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes <= 0):
+        problems.append(f"{where}.alert_offline_minutes: must be a positive number or null; ignored")
+        del clean["alert_offline_minutes"]
     for flag in VLAN_FLAGS:
         if flag in clean and not isinstance(clean[flag], bool):
             problems.append(f"{where}.{flag}: must be true or false; ignored")
@@ -608,7 +615,12 @@ def record_poll(db: sqlite3.Connection, clients: list[dict], now: int, max_gap: 
             "INSERT OR IGNORE INTO first_seen VALUES (?, ?, ?, ?, ?)",
             (mac, now, client.get("name"), client.get("ip"), vid),
         )
+        db.execute(
+            "INSERT OR REPLACE INTO last_seen VALUES (?, ?, ?, ?, ?)",
+            (mac, now, client.get("name"), client.get("ip"), vid),
+        )
     db.execute("DELETE FROM samples WHERE ts < ?", (now - RETENTION_SECONDS,))
+    db.execute("DELETE FROM last_seen WHERE ts < ?", (now - RETENTION_SECONDS,))
 
 
 def check_alerts(db: sqlite3.Connection, clients: list[dict], thresholds: dict, now: int, poll_interval: int) -> list[str]:
@@ -686,6 +698,82 @@ def new_device_alerts(db: sqlite3.Connection, clients: list[dict], thresholds: d
             )
             messages.append(f"🆕 New device joined: {describe(client, thresholds)}{note}")
     return messages
+
+
+def offline_minutes(thresholds: dict, mac: str, vid: int) -> Optional[float]:
+    """How long a client can be unseen before an offline alert: its own
+    `alert_offline_minutes` if it has the key (null opts it out), else its
+    VLAN's."""
+    client = thresholds.get("clients", {}).get(mac, {})
+    if "alert_offline_minutes" in client:
+        return client["alert_offline_minutes"]
+    return thresholds.get("vlans", {}).get(str(vid), {}).get("alert_offline_minutes")
+
+
+def offline_alerts(db: sqlite3.Connection, clients: list[dict], thresholds: dict, now: int) -> list[str]:
+    """Posts for clients unseen longer than their `alert_offline_minutes`,
+    once per absence, and for those clients coming back. Each poll's are
+    grouped into one post, so a VLAN dropping at once doesn't flood the
+    channel. Call after record_poll, which records sightings.
+
+    Only clients seen since this feature shipped can alert (last_seen starts
+    empty), so turning it on doesn't post about devices long gone. A poll
+    that sees no clients at all is more likely a controller glitch than
+    everything going offline, so it changes nothing."""
+    if not clients:
+        return []
+    present = {client["mac"] for client in clients}
+    back = []
+    for mac, last in db.execute("SELECT mac, ts FROM alerts WHERE kind = 'offline'").fetchall():
+        if mac in present:
+            db.execute("DELETE FROM alerts WHERE mac = ? AND kind = 'offline'", (mac,))
+            client = next(client for client in clients if client["mac"] == mac)
+            back.append((describe(client, thresholds), f"after {format_duration(now - last)}"))
+
+    gone = []
+    rows = db.execute(
+        """
+        SELECT mac, ts, name, ip, vid FROM last_seen
+        WHERE ts < ? AND mac NOT IN (SELECT mac FROM alerts WHERE kind = 'offline')
+        ORDER BY ts
+        """,
+        (now,),
+    ).fetchall()
+    for mac, last, name, ip, vid in rows:
+        minutes = offline_minutes(thresholds, mac, vid)
+        if minutes is None or now - last < minutes * 60:
+            continue
+        # The alert's ts is when the client was last seen, for the "back" post.
+        db.execute("INSERT OR REPLACE INTO alerts VALUES (?, 'offline', ?)", (mac, last))
+        client = {"mac": mac, "name": name, "ip": ip, "vid": vid}
+        gone.append((describe(client, thresholds), f"last seen {format_duration(now - last)} ago"))
+
+    messages = []
+    if gone:
+        messages.append(grouped("📴", "has gone offline", "devices have gone offline", gone))
+    if back:
+        messages.append(grouped("✅", "is back online", "devices are back online", back))
+    return messages
+
+
+def grouped(icon: str, one: str, many: str, items: list[tuple[str, str]]) -> str:
+    """One post for (client description, detail) pairs: a sentence for one
+    client, a list for several."""
+    if len(items) == 1:
+        (client, detail), = items
+        return f"{icon} {client} {one} ({detail})."
+    return f"{icon} {len(items)} {many}:\n" + "\n".join(f"• {client} ({detail})" for client, detail in items)
+
+
+def format_duration(seconds: int) -> str:
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours}h" if hours else f"{days}d"
 
 
 def is_randomized_mac(mac: str) -> bool:
@@ -938,6 +1026,7 @@ def run_once(config: Config, client: OmadaClient, db: sqlite3.Connection, now: i
     record_poll(db, clients, now, max_gap)
     report_threshold_problems(db, config.webhook_url, config.thresholds_path, problems)
     alerts = check_alerts(db, clients, thresholds, now, config.poll_interval) + new_device_alerts(db, clients, thresholds, now)
+    alerts += offline_alerts(db, clients, thresholds, now)
     if config.wan_ip_alerts:
         alerts += wan_ip_alerts(db, client, config, now)
     for message in alerts:
