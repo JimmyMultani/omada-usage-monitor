@@ -767,6 +767,8 @@ def grouped(icon: str, one: str, many: str, items: list[tuple[str, str]]) -> str
 
 def format_duration(seconds: int) -> str:
     minutes = seconds // 60
+    if not minutes:
+        return "under 1 min"
     if minutes < 60:
         return f"{minutes} min"
     hours, minutes = divmod(minutes, 60)

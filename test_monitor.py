@@ -356,7 +356,7 @@ class OfflineAlertTest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0], 0)
 
     def test_durations(self):
-        for seconds, text in ((59, "0 min"), (45 * 60, "45 min"), (3600, "1h"), (200 * 60, "3h 20m"), (49 * 3600, "2d 1h"), (2 * 86400, "2d")):
+        for seconds, text in ((0, "under 1 min"), (59, "under 1 min"), (60, "1 min"), (45 * 60, "45 min"), (3600, "1h"), (200 * 60, "3h 20m"), (49 * 3600, "2d 1h"), (2 * 86400, "2d")):
             with self.subTest(seconds=seconds):
                 self.assertEqual(monitor.format_duration(seconds), text)
 
