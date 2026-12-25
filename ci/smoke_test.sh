@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the image and runs it against a fake Omada API, checking that it
-# polls, raises a (dry-run) alert, serves Prometheus metrics that promtool
+# polls, raises a (dry-run) alert, posts offline and back-online alerts, serves Prometheus metrics that promtool
 # accepts, runs as the documented non-root user, reports healthy, and reports
 # failed polls in its metrics once the API goes away. A second container
 # checks that a compose-style `user:` override works too.
@@ -17,17 +17,29 @@ root=$(dirname "$ci_dir")
 
 docker build -t "$image" "$root"
 
+# The example file, plus a short offline limit for the fake laptop, which
+# drops off the network for 20s.
+smoke_thresholds=$(mktemp)
+python3 - "$root/thresholds.example.json" > "$smoke_thresholds" << 'EOF'
+import json, sys
+thresholds = json.load(open(sys.argv[1]))
+thresholds["clients"]["02-00-00-00-00-02"] = {"alert_offline_minutes": 0.1}
+print(json.dumps(thresholds))
+EOF
+chmod 644 "$smoke_thresholds"
+
 python3 "$ci_dir/fake_omada.py" "$port" &
 fake_pid=$!
 cleanup() {
   docker rm -f "$name" "$other_name" > /dev/null 2>&1 || true
   kill "$fake_pid" 2> /dev/null || true
+  rm -f "$smoke_thresholds"
 }
 trap cleanup EXIT
 
 start_monitor() {
-  local container=$1
-  shift
+  local container=$1 thresholds=$2
+  shift 2
   docker run -d --name "$container" "$@" \
     --add-host host.docker.internal:host-gateway \
     --health-interval 5s --health-start-period 5s \
@@ -36,14 +48,15 @@ start_monitor() {
     -e OMADA_OMADAC_ID=smoke -e OMADA_SITE_ID=smoke \
     -e POLL_INTERVAL_SECONDS=5 \
     -e METRICS_PORT=9877 \
-    -v "$root/thresholds.example.json:/config/thresholds.json:ro" \
+    -v "$thresholds:/config/thresholds.json:ro" \
     "$image" > /dev/null
 }
 
 # Expects a different WAN IP than the fake gateway's 203.0.113.10, so it must alert.
-start_monitor "$name" -e EXPECTED_WAN_IP=198.51.100.20 -e WAN_IP_HINT="Update the allowlist."
-# This one also posts to the fake Discord webhook, which rate-limits its first post.
-start_monitor "$other_name" --user "$other_user" --tmpfs "/data:uid=${other_user%:*},gid=${other_user#*:}" \
+start_monitor "$name" "$root/thresholds.example.json" -e EXPECTED_WAN_IP=198.51.100.20 -e WAN_IP_HINT="Update the allowlist."
+# This one also posts to the fake Discord webhook, which rate-limits its first post,
+# and has the laptop's offline limit.
+start_monitor "$other_name" "$smoke_thresholds" --user "$other_user" --tmpfs "/data:uid=${other_user%:*},gid=${other_user#*:}" \
   -e DISCORD_WEBHOOK_URL="http://host.docker.internal:$port/webhook"
 
 fail() {
@@ -148,6 +161,14 @@ sleep 11 # two more polls, which must not resend it
 delivered=$(camera_alerts_delivered)
 [ "$delivered" = 1 ] || fail "expected the camera alert delivered once, got $delivered"
 echo "ok: delivered exactly once"
+posted() {
+  grep -q "$1" <<< "$(curl -s "http://127.0.0.1:$port/webhook/posts")"
+}
+wait_for "an offline alert for the laptop" posted 'Smoke Laptop[^"]*has gone offline'
+wait_for "a back-online alert for the laptop" posted 'Smoke Laptop[^"]*is back online'
+if logs_contain "$name" "has gone offline"; then fail "offline alert without an offline limit"; fi
+echo "ok: offline alerts only where configured"
+
 # The 429 must not have failed a poll either.
 if logs_contain "$other_name" "poll failed"; then fail "a poll failed as $other_user"; fi
 echo "ok: no failed polls as $other_user, despite the 429"

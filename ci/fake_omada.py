@@ -3,7 +3,8 @@ container smoke test.
 
 Serves two clients over plain HTTP: an IoT client (VLAN 20) uploading at a
 steady 50 Mbps, enough to trip thresholds.example.json's sustained upload
-limit, and an idle client on the default VLAN.
+limit, and an idle client on the default VLAN that drops off the network
+from LAPTOP_AWAY[0] to LAPTOP_AWAY[1] seconds after start, for offline alerts.
 
 Also serves a gateway whose WAN1 has the documentation address WAN_IP, for
 WAN IP alerts, and fakes a Discord webhook at /webhook: the first post gets a 429 with
@@ -25,10 +26,12 @@ STARTED = time.time()
 WEBHOOK = {"rate_limited": False, "posts": []}
 GATEWAY_MAC = "02-00-00-00-00-FE"
 WAN_IP = "203.0.113.10"
+LAPTOP_AWAY = (20, 40)
 
 
 def clients() -> list[dict]:
     elapsed = time.time() - STARTED
+    laptop_away = LAPTOP_AWAY[0] <= elapsed < LAPTOP_AWAY[1]
     return [
         {
             "mac": "02-00-00-00-00-01", "name": "Smoke Camera", "ip": "10.0.20.10", "vid": 20,
@@ -39,7 +42,7 @@ def clients() -> list[dict]:
             "mac": "02-00-00-00-00-02", "name": "Smoke Laptop", "ip": "10.0.0.10", "vid": 0,
             "trafficUp": 0, "trafficDown": 0, "uptime": int(elapsed) + 1000,
         },
-    ]
+    ][: 1 if laptop_away else 2]
 
 
 class Handler(BaseHTTPRequestHandler):
