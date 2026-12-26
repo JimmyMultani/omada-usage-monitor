@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.6.0](https://github.com/JimmyMultani/omada-usage-monitor/compare/v1.5.0...v1.6.0) (2026-12-25)
+
+
+### Features
+
+* Alert when a device on a watched VLAN goes offline ([#47](https://github.com/JimmyMultani/omada-usage-monitor/issues/47)) ([5cdd396](https://github.com/JimmyMultani/omada-usage-monitor/commit/5cdd3966d3a8bbfaf490698c50a581c730dae4cf))
+
+
+### Bug Fixes
+
+* bump python from `f7fe79c` to `9d944bb` ([#41](https://github.com/JimmyMultani/omada-usage-monitor/issues/41)) ([d9eaf4d](https://github.com/JimmyMultani/omada-usage-monitor/commit/d9eaf4da5ccb705588d4c85da14c7d0f0b714cba))
+
 ## [1.5.0](https://github.com/JimmyMultani/omada-usage-monitor/compare/v1.4.1...v1.5.0) (2026-12-21)
 
 
