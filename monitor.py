@@ -11,10 +11,12 @@ file.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import ssl
 import sys
@@ -65,6 +67,11 @@ VLAN_KEYS = {"label", "quiet_hours", "alert_offline_minutes", *VLAN_FLAGS, *LIMI
 CLIENT_KEYS = {"note", "quiet_hours", "alert_offline_minutes", *LIMIT_KINDS}
 QUIET_HOURS_KEYS = {"hours", "sustained_mbps"}
 QUIET_HOURS_PATTERN = re.compile(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)", re.ASCII)
+# A gateway WAN IP in these is behind another router (double NAT or carrier-
+# grade NAT), so it isn't the public IP: RFC 1918 and RFC 6598.
+PRIVATE_WAN_NETWORKS = tuple(
+    ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+)
 MAC_PATTERN = re.compile(r"[0-9A-F]{2}(-[0-9A-F]{2}){5}")
 
 
@@ -86,6 +93,7 @@ class Config:
     wan_ip_alerts: bool = False
     expected_wan_ip: Optional[str] = None
     wan_ip_hint: Optional[str] = None
+    wan_ip_hostname: Optional[str] = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -114,6 +122,7 @@ class Config:
             wan_ip_alerts=os.environ.get("WAN_IP_ALERTS", "false").lower() == "true" or bool(os.environ.get("EXPECTED_WAN_IP")),
             expected_wan_ip=os.environ.get("EXPECTED_WAN_IP") or None,
             wan_ip_hint=os.environ.get("WAN_IP_HINT") or None,
+            wan_ip_hostname=os.environ.get("WAN_IP_HOSTNAME") or None,
         )
 
 
@@ -851,12 +860,33 @@ def check_wan_ip(db: sqlite3.Connection, ips: list[str], expected: Optional[str]
     return messages
 
 
-def wan_ip_alerts(db: sqlite3.Connection, client: OmadaClient, config: Config, now: int) -> list[str]:
-    """check_wan_ip on the gateway's live WAN IPs. A failed read (e.g. the
-    API client isn't allowed to see gateway status) doesn't fail the poll;
-    it's posted once per distinct error."""
+def is_private_wan_ip(ip: str) -> bool:
     try:
-        ips = client.wan_ips()
+        return any(ipaddress.ip_address(ip) in network for network in PRIVATE_WAN_NETWORKS)
+    except ValueError:
+        return False
+
+
+def public_wan_ips(ips: list[str], hostname: Optional[str]) -> list[str]:
+    """The gateway's WAN IPs, with private ones (it's behind another router)
+    replaced by what `hostname`, e.g. a DDNS name kept up to date with the
+    public IP, resolves to. Unchanged without a hostname or private IPs."""
+    if not hostname or not any(is_private_wan_ip(ip) for ip in ips):
+        return ips
+    try:
+        resolved = {info[4][0] for info in socket.getaddrinfo(hostname, None, socket.AF_INET)}
+    except OSError as error:
+        raise RuntimeError(f"WAN_IP_HOSTNAME lookup failed: {getattr(error, 'strerror', None) or error}") from error
+    return sorted({ip for ip in ips if not is_private_wan_ip(ip)} | resolved)
+
+
+def wan_ip_alerts(db: sqlite3.Connection, client: OmadaClient, config: Config, now: int) -> list[str]:
+    """check_wan_ip on the gateway's live WAN IPs, or the public IP behind
+    them with WAN_IP_HOSTNAME. A failed read (e.g. the API client isn't
+    allowed to see gateway status, or the hostname doesn't resolve) doesn't
+    fail the poll or count as a change; it's posted once per distinct error."""
+    try:
+        ips = public_wan_ips(client.wan_ips(), config.wan_ip_hostname)
     except Exception as error:
         print(f"WAN IP check failed: {error}", file=sys.stderr, flush=True)
         if get_meta(db, "wan_ip_error") == str(error):

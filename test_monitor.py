@@ -617,6 +617,47 @@ class WanIpTest(unittest.TestCase):
         self.assertEqual(monitor.wan_ip_alerts(self.db, client, config, self.now + 2 * INTERVAL), [])
         self.assertEqual(monitor.get_meta(self.db, "wan_ips"), self.OLD)
 
+    def resolves(self, *ips):
+        return mock.patch.object(monitor.socket, "getaddrinfo", return_value=[(2, 1, 6, "", (ip, 0)) for ip in ips])
+
+    def test_private_wan_ip_is_replaced_by_the_hostname(self):
+        with self.resolves(self.NEW) as lookup:
+            self.assertEqual(monitor.public_wan_ips(["10.0.0.2"], "home.example.net"), [self.NEW])
+        lookup.assert_called_once_with("home.example.net", None, monitor.socket.AF_INET)
+
+    def test_carrier_grade_nat_counts_as_private(self):
+        with self.resolves(self.NEW):
+            self.assertEqual(monitor.public_wan_ips(["100.64.1.2"], "home.example.net"), [self.NEW])
+
+    def test_public_wan_ip_skips_the_lookup(self):
+        with self.resolves(self.NEW) as lookup:
+            self.assertEqual(monitor.public_wan_ips([self.OLD], "home.example.net"), [self.OLD])
+        lookup.assert_not_called()
+
+    def test_without_a_hostname_private_ips_are_kept(self):
+        self.assertEqual(monitor.public_wan_ips(["192.168.1.2"], None), ["192.168.1.2"])
+
+    def test_only_private_wans_are_replaced(self):
+        with self.resolves(self.NEW):
+            self.assertEqual(monitor.public_wan_ips(["192.168.1.2", self.OLD], "home.example.net"), [self.NEW, self.OLD])
+
+    def test_failed_lookup_is_posted_once_and_is_not_a_change(self):
+        client = mock.Mock()
+        client.wan_ips.return_value = ["10.0.0.2"]
+        config = make_config("/tmp")
+        config.wan_ip_hostname = "home.example.net"
+        with self.resolves(self.OLD):
+            self.assertEqual(monitor.wan_ip_alerts(self.db, client, config, self.now), [])
+        error = monitor.socket.gaierror(-2, "Name or service not known")
+        with mock.patch.object(monitor.socket, "getaddrinfo", side_effect=error):
+            first = monitor.wan_ip_alerts(self.db, client, config, self.now + INTERVAL)
+            self.assertEqual(monitor.wan_ip_alerts(self.db, client, config, self.now + 2 * INTERVAL), [])
+        self.assertEqual(first, ["⚠️ Can't read the gateway's WAN IP, so WAN IP alerts are paused: `WAN_IP_HOSTNAME lookup failed: Name or service not known`"])
+        self.assertEqual(monitor.get_meta(self.db, "wan_ips"), self.OLD)
+        with self.resolves(self.NEW):
+            changed = monitor.wan_ip_alerts(self.db, client, config, self.now + 3 * INTERVAL)
+        self.assertEqual(changed, [f"🌐 The gateway's WAN IP changed: `{self.OLD}` → `{self.NEW}`."])
+
     def test_config_from_env(self):
         env = {k: "x" for k in ("OMADA_BASE_URL", "OMADA_CLIENT_ID", "OMADA_CLIENT_SECRET", "OMADA_OMADAC_ID", "OMADA_SITE_ID")}
         with mock.patch.dict(os.environ, env, clear=True):
@@ -627,6 +668,9 @@ class WanIpTest(unittest.TestCase):
             config = monitor.Config.from_env()
             self.assertTrue(config.wan_ip_alerts)
             self.assertEqual(config.expected_wan_ip, self.OLD)
+            self.assertIsNone(config.wan_ip_hostname)
+        with mock.patch.dict(os.environ, {**env, "WAN_IP_HOSTNAME": "home.example.net"}, clear=True):
+            self.assertEqual(monitor.Config.from_env().wan_ip_hostname, "home.example.net")
 
 
 class NewDeviceAlertTest(unittest.TestCase):
