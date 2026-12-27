@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.7.0](https://github.com/JimmyMultani/omada-usage-monitor/compare/v1.6.0...v1.7.0) (2026-12-27)
+
+
+### Features
+
+* Alert when a known device moves to a different VLAN ([#48](https://github.com/JimmyMultani/omada-usage-monitor/issues/48)) ([229d6ab](https://github.com/JimmyMultani/omada-usage-monitor/commit/229d6ab0c08bc95bb4061e194e3a4ab1e2496212))
+* Track the public IP behind another router with WAN_IP_HOSTNAME ([#49](https://github.com/JimmyMultani/omada-usage-monitor/issues/49)) ([008b7ec](https://github.com/JimmyMultani/omada-usage-monitor/commit/008b7ec51832c763f1a02f76382437f01bd94c38))
+
 ## [1.6.0](https://github.com/JimmyMultani/omada-usage-monitor/compare/v1.5.0...v1.6.0) (2026-12-25)
 
 
