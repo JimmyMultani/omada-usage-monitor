@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.8.0](https://github.com/JimmyMultani/omada-usage-monitor/compare/v1.7.0...v1.8.0) (2026-12-27)
+
+
+### Features
+
+* Post when a sustained-rate alert is over ([#52](https://github.com/JimmyMultani/omada-usage-monitor/issues/52)) ([2ac7365](https://github.com/JimmyMultani/omada-usage-monitor/commit/2ac736501e7fbf3e5d1f0b2c9e42dff6c0f11eb4))
+* Snooze a client's usage alerts until a date ([#51](https://github.com/JimmyMultani/omada-usage-monitor/issues/51)) ([36f5755](https://github.com/JimmyMultani/omada-usage-monitor/commit/36f57555868a46305d8649e21b6833e7b8edff11))
+
 ## [1.7.0](https://github.com/JimmyMultani/omada-usage-monitor/compare/v1.6.0...v1.7.0) (2026-12-27)
 
 
