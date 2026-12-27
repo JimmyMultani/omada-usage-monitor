@@ -298,6 +298,64 @@ class QuietHoursTest(unittest.TestCase):
         self.assertEqual(problems, ['x.quiet_hours: unknown key "daily_gb"; ignored'])
 
 
+class VlanChangeTest(unittest.TestCase):
+    CAM, PHONE = "11-11-11-11-11-11", "22-22-22-22-22-22"
+    THRESHOLDS = {"vlans": {"20": {"label": "IoT", "alert_vlan_changes": True}, "0": {"label": "Default"}, "30": {"label": "Guest"}}}
+
+    def setUp(self):
+        self.db = monitor.open_db(":memory:")
+        self.now = 1_000_000
+
+    def poll(self, *seen, minutes=5):
+        self.now += minutes * 60
+        clients = [client(mac=mac, vid=vid, name=mac[:2]) for mac, vid in seen]
+        messages = monitor.vlan_change_alerts(self.db, clients, self.THRESHOLDS, self.now)
+        monitor.record_poll(self.db, clients, self.now, INTERVAL * 2)
+        return messages
+
+    def test_leaving_a_watched_vlan_alerts(self):
+        self.poll((self.CAM, 20))
+        self.assertEqual(self.poll((self.CAM, 20)), [])
+        messages = self.poll((self.CAM, 0))
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0].startswith("🔀 **11** (Default,"))
+        self.assertTrue(messages[0].endswith("moved to a different VLAN (IoT → Default)."))
+
+    def test_joining_a_watched_vlan_alerts(self):
+        self.poll((self.PHONE, 0))
+        self.assertEqual(len(self.poll((self.PHONE, 20))), 1)
+
+    def test_moves_between_unwatched_vlans_do_not_alert(self):
+        self.poll((self.PHONE, 0))
+        self.assertEqual(self.poll((self.PHONE, 30)), [])
+
+    def test_compares_with_the_last_vlan_not_the_first(self):
+        self.poll((self.PHONE, 0))
+        self.poll((self.PHONE, 30))
+        self.assertEqual(self.poll((self.PHONE, 0)), [])
+
+    def test_first_sighting_and_unknown_vlan_do_not_alert(self):
+        self.assertEqual(self.poll((self.CAM, 20)), [])
+        self.assertEqual(self.poll((self.CAM, None)), [])
+
+    def test_moves_in_one_poll_share_a_post(self):
+        self.poll((self.CAM, 20), (self.PHONE, 0))
+        messages = self.poll((self.CAM, 0), (self.PHONE, 20))
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0].startswith("🔀 2 devices moved to a different VLAN:\n• "))
+
+    def test_flipping_device_posts_once_per_cooldown(self):
+        self.poll((self.CAM, 20))
+        posts = sum(len(self.poll((self.CAM, vid))) for vid in (0, 20, 0, 20))
+        self.assertEqual(posts, 1)
+        self.assertEqual(len(self.poll((self.CAM, 0), minutes=6 * 60)), 1)
+
+    def test_flag_must_be_boolean(self):
+        problems = []
+        self.assertEqual(monitor.check_entry("x", {"alert_vlan_changes": "yes"}, monitor.VLAN_KEYS, problems), {})
+        self.assertEqual(problems, ["x.alert_vlan_changes: must be true or false; ignored"])
+
+
 class OfflineAlertTest(unittest.TestCase):
     CAM, PLUG, PHONE = "11-11-11-11-11-11", "22-22-22-22-22-22", "33-33-33-33-33-33"
     THRESHOLDS = {
