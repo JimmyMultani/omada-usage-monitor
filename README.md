@@ -187,6 +187,7 @@ only needs to be readable.
 | `WAN_IP_ALERTS` | `false` | `true` = post when the gateway's WAN IP changes. See [WAN IP alerts](#wan-ip-alerts) |
 | `EXPECTED_WAN_IP` | unset | Also post (daily) while the WAN IP isn't this. Turns on `WAN_IP_ALERTS` by itself |
 | `WAN_IP_HINT` | unset | Extra line for WAN IP alerts, e.g. what to update |
+| `WAN_IP_HOSTNAME` | unset | For a gateway behind another router: a hostname, e.g. DDNS, that resolves to your public IP. See [Behind another router](#behind-another-router) |
 
 The image's healthcheck passes while the last successful poll is more recent
 than `max(15 min, 3 × POLL_INTERVAL_SECONDS)`.
@@ -327,6 +328,31 @@ not the device or site "public IP" fields, which some controllers fill with
 the gateway's LAN IP. The last-seen IP is kept in `/data`, so a restart
 neither re-alerts nor misses a change. If the API client can't read the WAN
 status, one ⚠️ post says so and polling carries on.
+
+### Behind another router
+
+If the gateway sits behind another router (double NAT, e.g. an ISP modem
+that can't be bridged) or carrier-grade NAT, its WAN IP is a private address
+(`10.x`, `172.16–31.x`, `192.168.x`, `100.64–127.x`) that never changes,
+while the public IP lives on the router in front of it. Set
+`WAN_IP_HOSTNAME` to a hostname that resolves to the public IP, usually a
+DDNS name your gateway or router keeps updated:
+
+```yaml
+      WAN_IP_HOSTNAME: home.example.net
+```
+
+While the gateway's WAN IP is private, alerts track what the hostname
+resolves to instead. A gateway with a public WAN IP is used as is, and the
+hostname isn't looked up. Keep in mind:
+
+- The alerts are only as current as the DDNS record. If its updater stops
+  working, the hostname keeps the old IP and a real change goes unnoticed.
+  DNS caching can also delay a change by up to the record's TTL.
+- A failed lookup doesn't fail the poll or count as a change. One ⚠️ post
+  says so, and checks carry on once the hostname resolves again.
+- The first poll after setting it posts one change, from the private IP to
+  the public one.
 
 ## Prometheus metrics
 
