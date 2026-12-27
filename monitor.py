@@ -60,7 +60,7 @@ BASELINE_MIN_GB = 1
 BASELINE_COOLDOWN_SECONDS = DAY
 
 LIMIT_KINDS = ("sustained_mbps", "daily_gb", "baseline_multiplier")
-VLAN_FLAGS = ("report_top_uploaders", "alert_new_devices")
+VLAN_FLAGS = ("report_top_uploaders", "alert_new_devices", "alert_vlan_changes")
 VLAN_KEYS = {"label", "quiet_hours", "alert_offline_minutes", *VLAN_FLAGS, *LIMIT_KINDS}
 CLIENT_KEYS = {"note", "quiet_hours", "alert_offline_minutes", *LIMIT_KINDS}
 QUIET_HOURS_KEYS = {"hours", "sustained_mbps"}
@@ -700,6 +700,24 @@ def new_device_alerts(db: sqlite3.Connection, clients: list[dict], thresholds: d
     return messages
 
 
+def vlan_change_alerts(db: sqlite3.Connection, clients: list[dict], thresholds: dict, now: int) -> list[str]:
+    """One post for clients seen on a different VLAN than last time, when
+    either VLAN has `alert_vlan_changes` set. Call before record_poll, which
+    overwrites the last-seen VLAN."""
+    watched = {vid for vid, vlan in thresholds.get("vlans", {}).items() if vlan.get("alert_vlan_changes")}
+    moved = []
+    for client in clients:
+        if client.get("vid") is None:  # Unknown, not a move to VLAN 0.
+            continue
+        row = db.execute("SELECT vid FROM last_seen WHERE mac = ?", (client["mac"],)).fetchone()
+        old, new = (str(row[0]) if row else None), str(client["vid"])
+        if old is None or old == new or not {old, new} & watched:
+            continue
+        if claim_alert(db, client["mac"], "vlan_change", now):
+            moved.append((describe(client, thresholds), f"{vlan_label(thresholds, int(old))} → {vlan_label(thresholds, int(new))}"))
+    return [grouped("🔀", "moved to a different VLAN", "devices moved to a different VLAN", moved)] if moved else []
+
+
 def offline_minutes(thresholds: dict, mac: str, vid: int) -> Optional[float]:
     """How long a client can be unseen before an offline alert: its own
     `alert_offline_minutes` if it has the key (null opts it out), else its
@@ -1025,10 +1043,11 @@ def run_once(config: Config, client: OmadaClient, db: sqlite3.Connection, now: i
     max_gap = config.poll_interval * 2
     thresholds, problems = load_thresholds(config.thresholds_path)
     clients = client.list_clients()
+    moves = vlan_change_alerts(db, clients, thresholds, now)
     record_poll(db, clients, now, max_gap)
     report_threshold_problems(db, config.webhook_url, config.thresholds_path, problems)
     alerts = check_alerts(db, clients, thresholds, now, config.poll_interval) + new_device_alerts(db, clients, thresholds, now)
-    alerts += offline_alerts(db, clients, thresholds, now)
+    alerts += offline_alerts(db, clients, thresholds, now) + moves
     if config.wan_ip_alerts:
         alerts += wan_ip_alerts(db, client, config, now)
     for message in alerts:

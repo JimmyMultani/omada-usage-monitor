@@ -35,6 +35,10 @@ ghcr.io/jimmymultani/omada-usage-monitor
   `alert_offline_minutes` hasn't been seen for that long, and again when it's
   back. Catches a camera or sensor going dark. Devices that go offline in the
   same poll share one post.
+- **🔀 VLAN change** (opt-in per VLAN): a known device shows up on a
+  different VLAN than last time, moving into or out of a VLAN with
+  `alert_vlan_changes`. Catches an IoT device landing on your main network,
+  e.g. from a misconfigured port or SSID, or a copied MAC.
 - **📊 Daily report** (once a day, after `DAILY_REPORT_HOUR` local time): the
   top 10 clients by total traffic, the top uploaders on VLANs marked
   `report_top_uploaders`, and any device first seen in the last 24 hours.
@@ -201,6 +205,7 @@ than `max(15 min, 3 × POLL_INTERVAL_SECONDS)`.
       "report_top_uploaders": true,
       "alert_new_devices": true,
       "alert_offline_minutes": 30,
+      "alert_vlan_changes": true,
       "baseline_multiplier": { "up": 5, "down": 5 },
       "sustained_mbps": { "up": 10, "down": 100 },
       "quiet_hours": { "hours": "01:00-06:00", "sustained_mbps": { "up": 5 } },
@@ -232,6 +237,10 @@ than `max(15 min, 3 × POLL_INTERVAL_SECONDS)`.
   upgraded to a version with this setting count, so turning it on doesn't
   post about devices that left long ago. Keep it above
   `POLL_INTERVAL_SECONDS`, or a device missing from one poll alerts.
+- **`alert_vlan_changes`** posts when a device moves into or out of that
+  VLAN, compared with the VLAN it was last seen on. Each device posts at most
+  once every 6 hours, so one that flips between SSIDs doesn't flood the
+  channel, and devices moving in the same poll share one post.
 - **`sustained_mbps`** is the per-poll rate limit, which must be exceeded for 3
   polls in a row. **`daily_gb`** is the rolling 24-hour total limit.
   **`baseline_multiplier`** alerts when the last 24 hours exceed that multiple

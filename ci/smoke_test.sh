@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the image and runs it against a fake Omada API, checking that it
-# polls, raises a (dry-run) alert, posts offline and back-online alerts, serves Prometheus metrics that promtool
+# polls, raises a (dry-run) alert, posts offline, back-online and VLAN change alerts, serves Prometheus metrics that promtool
 # accepts, runs as the documented non-root user, reports healthy, and reports
 # failed polls in its metrics once the API goes away. A second container
 # checks that a compose-style `user:` override works too.
@@ -168,6 +168,10 @@ wait_for "an offline alert for the laptop" posted 'Smoke Laptop[^"]*has gone off
 wait_for "a back-online alert for the laptop" posted 'Smoke Laptop[^"]*is back online'
 if logs_contain "$name" "has gone offline"; then fail "offline alert without an offline limit"; fi
 echo "ok: offline alerts only where configured"
+# thresholds.example.json watches IoT, which the laptop came back on.
+# Posts are stored JSON-escaped (→ is \u2192), so check the arrow in the dry-run log.
+wait_for "a VLAN change alert for the laptop" posted 'Smoke Laptop[^"]*moved to a different VLAN'
+wait_for "a dry-run VLAN change alert" logs_contain "$name" "Smoke Laptop.*moved to a different VLAN (Default → IoT)"
 
 # The 429 must not have failed a poll either.
 if logs_contain "$other_name" "poll failed"; then fail "a poll failed as $other_user"; fi
