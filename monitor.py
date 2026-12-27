@@ -64,7 +64,7 @@ BASELINE_COOLDOWN_SECONDS = DAY
 LIMIT_KINDS = ("sustained_mbps", "daily_gb", "baseline_multiplier")
 VLAN_FLAGS = ("report_top_uploaders", "alert_new_devices", "alert_vlan_changes")
 VLAN_KEYS = {"label", "quiet_hours", "alert_offline_minutes", *VLAN_FLAGS, *LIMIT_KINDS}
-CLIENT_KEYS = {"note", "quiet_hours", "alert_offline_minutes", *LIMIT_KINDS}
+CLIENT_KEYS = {"note", "quiet_hours", "alert_offline_minutes", "snooze_until", *LIMIT_KINDS}
 QUIET_HOURS_KEYS = {"hours", "sustained_mbps"}
 QUIET_HOURS_PATTERN = re.compile(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)", re.ASCII)
 # A gateway WAN IP in these is behind another router (double NAT or carrier-
@@ -328,6 +328,9 @@ def check_entry(where: str, entry: object, allowed: set, problems: list[str]) ->
     if "label" in clean and not isinstance(clean["label"], str):
         problems.append(f"{where}.label: must be a string; ignored")
         del clean["label"]
+    if "snooze_until" in clean and not is_date(clean["snooze_until"]):
+        problems.append(f'{where}.snooze_until: must be a date like "2026-12-28"; ignored')
+        del clean["snooze_until"]
     minutes = clean.get("alert_offline_minutes")
     if minutes is not None and (isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes <= 0):
         problems.append(f"{where}.alert_offline_minutes: must be a positive number or null; ignored")
@@ -386,6 +389,23 @@ def check_quiet_hours(where: str, quiet: object, problems: list[str]) -> Optiona
         return None
     limits = check_limits(f"{where}.sustained_mbps", quiet["sustained_mbps"], problems)
     return None if limits is None else {"hours": hours, "sustained_mbps": limits}
+
+
+def is_date(value: object) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value, re.ASCII):
+        return False
+    try:
+        time.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def snoozed_until(thresholds: dict, mac: str, now: int) -> Optional[str]:
+    """The client's `snooze_until` date while it's still in the future (local
+    time), else None. A snooze ends at the start of that day."""
+    until = thresholds.get("clients", {}).get(mac, {}).get("snooze_until")
+    return until if until and time.strftime("%Y-%m-%d", time.localtime(now)) < until else None
 
 
 def report_threshold_problems(db: sqlite3.Connection, webhook_url: Optional[str], path: str, problems: list[str]) -> None:
@@ -638,6 +658,10 @@ def check_alerts(db: sqlite3.Connection, clients: list[dict], thresholds: dict, 
     arrows = {"up": "uploading", "down": "downloading"}
     for client in clients:
         mac, vid = client["mac"], client.get("vid") or 0
+        if snoozed_until(thresholds, mac, now):
+            # Skipped before claiming, so no cooldown starts: still over a
+            # limit when the snooze ends means an alert right away.
+            continue
         limits = limits_for(thresholds, mac, vid)
         up_24h, down_24h = daily_totals(db, mac, now)
         totals = {"up": up_24h, "down": down_24h}
@@ -947,6 +971,14 @@ def build_report(db: sqlite3.Connection, thresholds: dict, now: int) -> str:
             f"• {name or '?'} — `{ip}` `{mac}` ({vlan_label(thresholds, vid)})" + (" — randomized MAC" if is_randomized_mac(mac) else "")
             for name, ip, mac, vid in new_devices
         ]
+    snoozed = sorted(
+        (until, mac) for mac in thresholds.get("clients", {}) if (until := snoozed_until(thresholds, mac, now))
+    )
+    if snoozed:
+        parts.append("**Snoozed** (no usage alerts)")
+        for until, mac in snoozed:
+            row = db.execute("SELECT name FROM first_seen WHERE mac = ?", (mac,)).fetchone()
+            parts.append(f"• {(row and row[0]) or mac} `{mac}` — until {until}")
     return "\n".join(parts)
 
 

@@ -193,6 +193,66 @@ class AlertTest(unittest.TestCase):
         self.assertTrue(monitor.claim_alert(self.db, "m", "daily_up", monitor.ALERT_COOLDOWN_SECONDS))
 
 
+class SnoozeTest(unittest.TestCase):
+    MAC = "11-11-11-11-11-11"
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {"TZ": "EST5"})
+        env.start()
+        time.tzset()
+        self.addCleanup(time.tzset)
+        self.addCleanup(env.stop)
+        self.db = monitor.open_db(":memory:")
+        self.now = self.at("2026-12-27 12:00")
+
+    @staticmethod
+    def at(when):
+        return int(time.mktime(time.strptime(when, "%Y-%m-%d %H:%M")))
+
+    def thresholds(self, until):
+        return {**THRESHOLDS, "clients": {self.MAC: {"snooze_until": until}}}
+
+    def big_day(self, thresholds):
+        """A 6 GB upload (IoT's daily limit is 5 GB); returns the alerts."""
+        monitor.record_poll(self.db, [client(up=0)], self.now, INTERVAL * 2)
+        self.now += INTERVAL
+        monitor.record_poll(self.db, [client(up=6 * 10**9)], self.now, INTERVAL * 2)
+        return monitor.check_alerts(self.db, [client(up=6 * 10**9)], thresholds, self.now, INTERVAL)
+
+    def test_snoozed_client_does_not_alert_and_alerts_when_it_ends(self):
+        thresholds = self.thresholds("2026-12-28")
+        self.assertEqual(self.big_day(thresholds), [])
+        self.assertEqual(monitor.check_alerts(self.db, [client(up=6 * 10**9)], thresholds, self.at("2026-12-27 23:59"), INTERVAL), [])
+        ended = monitor.check_alerts(self.db, [client(up=6 * 10**9)], thresholds, self.at("2026-12-28 00:00"), INTERVAL)
+        self.assertEqual(len(ended), 1)
+        self.assertIn("uploaded 6.0 GB", ended[0])
+
+    def test_past_snooze_does_nothing(self):
+        self.assertEqual(len(self.big_day(self.thresholds("2026-12-27"))), 1)
+
+    def test_snooze_keeps_other_clients_alerting(self):
+        thresholds = {**THRESHOLDS, "clients": {"AA-AA-AA-AA-AA-AA": {"snooze_until": "2027-01-01"}}}
+        self.assertEqual(len(self.big_day(thresholds)), 1)
+
+    def test_snooze_must_be_a_date(self):
+        for value in ("2026-02-30", "28/12/2026", "2026-12-28T10:00", 20261228, None):
+            with self.subTest(value=value):
+                problems = []
+                self.assertEqual(monitor.check_entry("x", {"snooze_until": value}, monitor.CLIENT_KEYS, problems), {})
+                self.assertEqual(problems, ['x.snooze_until: must be a date like "2026-12-28"; ignored'])
+
+    def test_snooze_is_only_for_clients(self):
+        problems = []
+        monitor.check_entry("x", {"snooze_until": "2026-12-28"}, monitor.VLAN_KEYS, problems)
+        self.assertEqual(problems, ['x: unknown key "snooze_until"; ignored'])
+
+    def test_report_lists_active_snoozes(self):
+        self.big_day(self.thresholds("2026-12-28"))
+        report = monitor.build_report(self.db, self.thresholds("2026-12-28"), self.now)
+        self.assertTrue(report.endswith(f"**Snoozed** (no usage alerts)\n• Cam `{self.MAC}` — until 2026-12-28"))
+        self.assertNotIn("Snoozed", monitor.build_report(self.db, self.thresholds("2026-12-27"), self.now))
+
+
 class QuietHoursTest(unittest.TestCase):
     MAC = "11-11-11-11-11-11"
     EXEMPT = "AA-AA-AA-AA-AA-AA"

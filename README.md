@@ -246,6 +246,12 @@ than `max(15 min, 3 × POLL_INTERVAL_SECONDS)`.
   polls in a row. **`daily_gb`** is the rolling 24-hour total limit.
   **`baseline_multiplier`** alerts when the last 24 hours exceed that multiple
   of the client's usual day. All three take separate `up` and `down` values.
+- **`snooze_until`** (clients only) mutes a client's usage alerts until the
+  start of that local date, e.g. `"2026-12-28"` for a big game update or
+  backup today. 📴 offline and 🔀 VLAN change alerts still post. Muted alerts
+  don't start a cooldown, so a client still over a limit when the snooze ends
+  alerts right away. Active snoozes are listed in the daily report, and an
+  expired one does nothing, so there's no need to rush to remove it.
 - **`quiet_hours`** sets different `sustained_mbps` limits for part of the day
   (see [Quiet hours](#quiet-hours)). Works on VLANs and clients.
 - **`clients`** is keyed by MAC address. Lowercase and colons are fine; they're
