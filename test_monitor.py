@@ -430,6 +430,55 @@ class OfflineAlertTest(unittest.TestCase):
         self.assertEqual(problems, [])
 
 
+class SustainedRecoveryTest(unittest.TestCase):
+    """IoT's sustained upload limit in THRESHOLDS is 10 Mbps."""
+
+    def setUp(self):
+        self.db = monitor.open_db(":memory:")
+        self.now, self.up = 1_000_000, 0
+        self.poll(0)
+
+    def poll(self, rate, thresholds=THRESHOLDS, gap=INTERVAL):
+        self.now += gap
+        self.up += upload_mbps(rate)
+        monitor.record_poll(self.db, [client(up=self.up)], self.now, INTERVAL * 2)
+        return monitor.check_alerts(self.db, [client(up=self.up)], thresholds, self.now, INTERVAL)
+
+    def rates(self, *rates, **kwargs):
+        return [self.poll(rate, **kwargs) for rate in rates]
+
+    def test_back_under_for_three_polls_posts_once(self):
+        self.assertEqual([len(m) for m in self.rates(12, 12, 12)], [0, 0, 1])
+        self.assertEqual(self.rates(12, 3, 3), [[], [], []])
+        recovered = self.poll(3)
+        self.assertEqual(len(recovered), 1)
+        self.assertTrue(recovered[0].startswith("✅ **Cam**"))
+        self.assertTrue(recovered[0].endswith("is uploading under 10 Mbps again, 20 min after the alert."))
+        self.assertEqual(self.rates(3, 3, 3), [[], [], []])
+
+    def test_one_quiet_poll_is_not_recovery(self):
+        self.rates(12, 12, 12)
+        self.assertEqual(self.rates(3, 12, 3, 3), [[], [], [], []])
+
+    def test_no_recovery_post_without_an_alert(self):
+        self.rates(12, 12, 12, 3, 3, 3)
+        # Over again inside the 6h cooldown: no ⚠️, so no ✅ either.
+        self.assertEqual(self.rates(12, 12, 12, 3, 3, 3), [[]] * 6)
+
+    def test_removed_limit_clears_without_a_post(self):
+        self.rates(12, 12, 12)
+        unlimited = {**THRESHOLDS, "vlans": {**THRESHOLDS["vlans"], "20": {"label": "IoT"}}}
+        self.assertEqual(self.poll(12, thresholds=unlimited), [])
+        self.assertEqual(self.rates(3, 3, 3), [[], [], []])
+
+    def test_needs_contiguous_polls(self):
+        self.rates(12, 12, 12)
+        self.assertEqual(self.rates(3, 3), [[], []])
+        self.assertEqual(self.poll(3, gap=3 * INTERVAL), [])
+        self.assertEqual(self.rates(3, 3), [[], []])
+        self.assertEqual(len(self.poll(3)), 1)
+
+
 class BaselineAlertTest(unittest.TestCase):
     """Days are written as one sample each; day 0 is the current 24h window."""
 

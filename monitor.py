@@ -450,10 +450,11 @@ def quiet_limit(thresholds: dict, mac: str, vid: int, direction: str, since: int
     return None
 
 
-def sustained_rate(db: sqlite3.Connection, mac: str, direction: str, polls: int, max_gap: int) -> Optional[float]:
-    """Lowest per-poll rate (Mbps) across the last `polls` samples, or None if
-    there aren't that many contiguous samples. "Lowest" means every one of the
-    polls was at least this fast — a sustained rate, not a single spike."""
+def recent_rates(db: sqlite3.Connection, mac: str, direction: str, polls: int, max_gap: int) -> Optional[list[float]]:
+    """Per-poll rates (Mbps) of the last `polls` samples, or None if there
+    aren't that many contiguous samples. Their minimum is a sustained rate
+    (every poll was at least that fast, not a single spike), and their
+    maximum says whether a client has stayed under a limit."""
     column = "up_bytes" if direction == "up" else "down_bytes"
     rows = db.execute(
         f"SELECT ts, {column}, seconds FROM samples WHERE mac = ? ORDER BY ts DESC LIMIT ?",
@@ -464,7 +465,7 @@ def sustained_rate(db: sqlite3.Connection, mac: str, direction: str, polls: int,
     for newer, older in zip(rows, rows[1:]):
         if newer[0] - older[0] > max_gap:
             return None
-    return min(mbps(byte_count, seconds) for _, byte_count, seconds in rows)
+    return [mbps(byte_count, seconds) for _, byte_count, seconds in rows]
 
 
 def daily_totals(db: sqlite3.Connection, mac: str, now: int) -> tuple[int, int]:
@@ -647,17 +648,30 @@ def check_alerts(db: sqlite3.Connection, clients: list[dict], thresholds: dict, 
             since = now - SUSTAINED_POLLS * poll_interval
             quiet = quiet_limit(thresholds, mac, vid, direction, since, now)
             limit, hours = quiet or (limits["sustained_mbps"].get(direction), None)
-            if limit is not None:
-                # A separate kind, so an evening alert's cooldown doesn't hide a quiet-hours one.
-                kind = f"quiet_{direction}" if hours else f"sustained_{direction}"
-                rate = sustained_rate(db, mac, direction, SUSTAINED_POLLS, max_gap)
-                if rate is not None and rate > limit and claim_alert(db, mac, kind, now):
-                    when = f"quiet hours {hours} " if hours else ""
-                    minutes = SUSTAINED_POLLS * poll_interval // 60
-                    messages.append(
-                        f"⚠️ {describe(client, thresholds)} has been {arrows[direction]} at ≥ {rate:.1f} Mbps "
-                        f"for ~{minutes} min ({when}limit {limit} Mbps).\n{footer}"
-                    )
+            # Set when a sustained alert posts, so its ✅ follows exactly one ⚠️.
+            over = f"sustained_over_{direction}"
+            rates = recent_rates(db, mac, direction, SUSTAINED_POLLS, max_gap)
+            # A separate kind, so an evening alert's cooldown doesn't hide a quiet-hours one.
+            kind = f"quiet_{direction}" if hours else f"sustained_{direction}"
+            if limit is not None and rates and min(rates) > limit and claim_alert(db, mac, kind, now):
+                when = f"quiet hours {hours} " if hours else ""
+                minutes = SUSTAINED_POLLS * poll_interval // 60
+                messages.append(
+                    f"⚠️ {describe(client, thresholds)} has been {arrows[direction]} at ≥ {min(rates):.1f} Mbps "
+                    f"for ~{minutes} min ({when}limit {limit} Mbps).\n{footer}"
+                )
+                db.execute("INSERT OR REPLACE INTO alerts VALUES (?, ?, ?)", (mac, over, now))
+            elif limit is None or (rates and max(rates) <= limit):
+                # Back under for as many polls as it took to alert, or no
+                # limit anymore (then quietly, since there's nothing to be under).
+                row = db.execute("SELECT ts FROM alerts WHERE mac = ? AND kind = ?", (mac, over)).fetchone()
+                if row:
+                    db.execute("DELETE FROM alerts WHERE mac = ? AND kind = ?", (mac, over))
+                    if limit is not None:
+                        messages.append(
+                            f"✅ {describe(client, thresholds)} is {arrows[direction]} under {limit} Mbps again, "
+                            f"{format_duration(now - row[0])} after the alert."
+                        )
 
             limit = limits["daily_gb"].get(direction)
             if limit is not None and gb(totals[direction]) > limit and claim_alert(db, mac, f"daily_{direction}", now):

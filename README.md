@@ -19,7 +19,8 @@ ghcr.io/jimmymultani/omada-usage-monitor
 
 - **⚠️ Sustained rate:** a client's upload or download stays above its
   `sustained_mbps` limit for 3 consecutive polls (~15 min at the default
-  interval). A single spike never alerts. The limit can be different
+  interval). A single spike never alerts. A ✅ follows once it's been back
+  under the limit for 3 polls in a row. The limit can be different
   overnight (see [Quiet hours](#quiet-hours)).
 - **📈 Daily volume:** a client's rolling 24-hour upload or download passes its
   `daily_gb` limit.
